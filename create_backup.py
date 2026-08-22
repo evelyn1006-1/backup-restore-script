@@ -45,6 +45,7 @@ EXCLUDE_PATTERNS = (
     ".local/share/claude/versions",
     ".local/state/claude/locks",
     "backups/artifacts",
+    "evelyn_mcp_netbridge/.state/artifacts",
     "discord-backup-restore",
     "restored-home_backup_*",
     ".gunicorn",

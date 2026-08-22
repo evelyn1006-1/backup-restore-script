@@ -5,6 +5,7 @@ home_backup_*.tar.gz
 home_backup_*.tar.gz.*
 *.part*of*
 __pycache__/
+compact-window7-before-fix-20260809/
 *.py[cod]
 .pytest_cache/
 .mypy_cache/
