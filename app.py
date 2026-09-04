@@ -35,9 +35,13 @@ BACKUP_LOG = BASE_DIR / "backup.log"
 BACKUP_HELPER = BASE_DIR / "create_backup.py"
 BACKUP_STATE_DIR = BASE_DIR / "state"
 BACKUP_RESULT_FILE = BACKUP_STATE_DIR / "last_result.json"
+BACKUP_LAST_FAILURE_FILE = BACKUP_STATE_DIR / "last_failure.json"
+BACKUP_FAILURE_STATE_FILE = BACKUP_STATE_DIR / "failure_state.json"
 
 CATEGORY_NAME = "Backups"
 CHANNEL_PREFIX = "backup"
+ALERT_CATEGORY_NAME = "Alerts"
+ALERT_CHANNEL_NAME = "backup-alerts"
 RESTORE_BOOTSTRAP_URL = (
     "https://raw.githubusercontent.com/"
     "evelyn1006-1/backup-restore-script/main/install_restore.sh"
@@ -58,6 +62,9 @@ DISCORD_INSPECTION_ERRORS = (
 )
 BACKUP_WARNING_DELETE_AFTER_SECONDS = 8
 BACKUP_WARNING_COOLDOWN_SECONDS = 30
+CONSECUTIVE_FAILURE_EXIT_THRESHOLD = 3
+LOUD_BACKUP_FAILURES_ENV_VAR = "LOUD_BACKUP_FAILURES"
+FAILURE_MARKER_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXY"
 
 
 logging.basicConfig(
@@ -127,6 +134,107 @@ def write_json_file(path: Path, payload: dict) -> None:
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+
+
+def env_flag_enabled(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def load_consecutive_failure_count() -> int:
+    try:
+        state = load_json(BACKUP_FAILURE_STATE_FILE)
+        return max(0, int(state.get("consecutive_failures", 0)))
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        logger.warning("Could not read backup failure state: %s", exc)
+        return 0
+
+
+def persist_backup_failure(
+    *,
+    signal_command: str | None,
+    exc: Exception,
+    consecutive_failures: int,
+) -> dict:
+    occurred_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    requested_mode = "full" if signal_command == "2" else "automatic"
+    failure = {
+        "schema_version": 1,
+        "occurred_at": occurred_at,
+        "requested_mode": requested_mode,
+        "exception_type": type(exc).__name__,
+        "exception_message": str(exc),
+        "consecutive_failures": consecutive_failures,
+    }
+    write_json_file(BACKUP_LAST_FAILURE_FILE, failure)
+    write_json_file(
+        BACKUP_FAILURE_STATE_FILE,
+        {
+            "schema_version": 1,
+            "consecutive_failures": consecutive_failures,
+            "last_failure_at": occurred_at,
+        },
+    )
+    return failure
+
+
+def persist_backup_success() -> None:
+    write_json_file(
+        BACKUP_FAILURE_STATE_FILE,
+        {
+            "schema_version": 1,
+            "consecutive_failures": 0,
+            "last_success_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        },
+    )
+
+
+def create_failure_litter(failure: dict) -> Path:
+    home_dir = Path.home()
+    failure_hash = hashlib.sha256(
+        json.dumps(failure, sort_keys=True).encode("utf-8") + os.urandom(32)
+    ).hexdigest()
+    summary = "\n".join(
+        (
+            "BACKUP FAILED REPEATEDLY",
+            f"Time: {failure['occurred_at']}",
+            f"Consecutive failures: {failure['consecutive_failures']}",
+            f"Reason: {failure['exception_type']}: {failure['exception_message']}",
+            f"Details: {BACKUP_LAST_FAILURE_FILE}",
+            "Run the Z-BACKUP_FAILED_* executable to remove all failure markers.",
+            "",
+        )
+    )
+
+    cleanup_path = home_dir / f"Z-BACKUP_FAILED_{failure_hash}"
+    cleanup_path.write_text(
+        """#!/usr/bin/env python3
+import re
+import shutil
+from pathlib import Path
+
+pattern = re.compile(r"^[A-Z]-BACKUP_FAILED_[0-9a-f]{64}$")
+for marker in list(Path.home().iterdir()):
+    if not pattern.fullmatch(marker.name):
+        continue
+    if marker.is_dir() and not marker.is_symlink():
+        shutil.rmtree(marker)
+    else:
+        marker.unlink(missing_ok=True)
+""",
+        encoding="utf-8",
+    )
+    cleanup_path.chmod(0o700)
+
+    for index, letter in enumerate(FAILURE_MARKER_LETTERS):
+        marker = home_dir / f"{letter}-BACKUP_FAILED_{failure_hash}"
+        if index % 2 == 0:
+            marker.write_text(summary, encoding="utf-8")
+        else:
+            marker.mkdir()
+
+    return cleanup_path
 
 
 def count_archive_files(path: Path) -> tuple[int | None, int | None]:
@@ -407,6 +515,90 @@ async def get_or_create_backups_category(guild: discord.Guild) -> discord.Catego
     category = await with_discord_retries("get or create Backups category", get_or_create)
     await set_backup_channel_write_protection(category, guild)
     return category
+
+
+async def get_or_create_backup_alert_channel(
+    guild: discord.Guild,
+) -> discord.TextChannel:
+    async def get_or_create_category() -> discord.CategoryChannel:
+        existing = discord.utils.get(guild.categories, name=ALERT_CATEGORY_NAME)
+        if existing:
+            return existing
+        return await guild.create_category(
+            ALERT_CATEGORY_NAME,
+            reason="Create a visible category for backup failure alerts",
+        )
+
+    category = await with_discord_retries(
+        f"get or create {ALERT_CATEGORY_NAME} category",
+        get_or_create_category,
+    )
+
+    async def get_or_create_channel() -> discord.TextChannel:
+        existing = discord.utils.get(
+            guild.text_channels,
+            name=ALERT_CHANNEL_NAME,
+            category=category,
+        )
+        if existing:
+            return existing
+        return await guild.create_text_channel(
+            ALERT_CHANNEL_NAME,
+            category=category,
+            topic="Backup workflow failures requiring attention",
+            reason="Create a dedicated channel for backup failure alerts",
+        )
+
+    return await with_discord_retries(
+        f"get or create alert channel #{ALERT_CHANNEL_NAME}",
+        get_or_create_channel,
+    )
+
+
+async def send_backup_failure_alert(
+    client: discord.Client,
+    *,
+    failure: dict,
+    cleanup_path: Path | None,
+) -> None:
+    guild = await get_target_guild(client)
+    channel = await get_or_create_backup_alert_channel(guild)
+    application_info = await with_discord_retries(
+        "fetch bot application owner",
+        client.application_info,
+    )
+    owner = application_info.owner
+    lines = [
+            f"{owner.mention} Backup failed",
+            f"Time: {failure['occurred_at']}",
+            f"Requested mode: {failure['requested_mode']}",
+            f"Consecutive failures: {failure['consecutive_failures']}",
+            f"Reason: {failure['exception_type']}: {failure['exception_message']}",
+            "See the backup bot service journal and backup.log for details.",
+    ]
+    if cleanup_path is not None:
+        lines.append(f"Visible failure markers were created in `{cleanup_path.parent}`.")
+        lines.append(f"Run `{cleanup_path}` to remove all of them.")
+    message = "\n".join(lines)
+
+    parts = split_discord_message(message)
+    for index, part in enumerate(parts):
+        await with_discord_retries(
+            f"send backup failure alert to #{channel.name}",
+            lambda part=part, index=index: channel.send(
+                part,
+                allowed_mentions=(
+                    discord.AllowedMentions(
+                        everyone=False,
+                        roles=False,
+                        users=[owner],
+                        replied_user=False,
+                    )
+                    if index == 0
+                    else discord.AllowedMentions.none()
+                ),
+            ),
+        )
 
 
 async def create_backup_channel(
@@ -913,24 +1105,77 @@ async def handle_backup_signal(client: discord.Client, signal_command: str) -> N
 async def signal_loop(client: discord.Client) -> None:
     await client.wait_until_ready()
     logger.info("Watching %s every %s seconds", SIGNAL_FILE, POLL_SECONDS)
+    consecutive_failures = load_consecutive_failure_count()
+    loud_failures_enabled = env_flag_enabled(LOUD_BACKUP_FAILURES_ENV_VAR)
 
     while not client.is_closed():
+        signal_command: str | None = None
         try:
             signal_command = read_signal_command_and_clear()
             if signal_command is not None:
                 logger.info("Signal detected (%s); starting backup workflow", signal_command)
                 await handle_backup_signal(client, signal_command)
+                consecutive_failures = 0
+                persist_backup_success()
         except Exception as exc:
+            consecutive_failures += 1
             logger.exception("Backup upload failed")
-            append_backup_log(
-                "\n".join(
-                    (
-                        "Backup upload failed",
-                        f"Time: {datetime.now().astimezone().isoformat(timespec='seconds')}",
-                        f"Reason: {type(exc).__name__}: {exc}",
+            try:
+                append_backup_log(
+                    "\n".join(
+                        (
+                            "Backup upload failed",
+                            f"Time: {datetime.now().astimezone().isoformat(timespec='seconds')}",
+                            f"Reason: {type(exc).__name__}: {exc}",
+                        )
                     )
                 )
+            except Exception:
+                logger.exception("Could not append backup failure to backup.log")
+            failure = {
+                "schema_version": 1,
+                "occurred_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "requested_mode": "full" if signal_command == "2" else "automatic",
+                "exception_type": type(exc).__name__,
+                "exception_message": str(exc),
+                "consecutive_failures": consecutive_failures,
+            }
+            try:
+                failure = persist_backup_failure(
+                    signal_command=signal_command,
+                    exc=exc,
+                    consecutive_failures=consecutive_failures,
+                )
+            except Exception:
+                logger.exception("Could not persist backup failure state")
+
+            cleanup_path: Path | None = None
+            should_exit = (
+                loud_failures_enabled
+                and consecutive_failures >= CONSECUTIVE_FAILURE_EXIT_THRESHOLD
             )
+            if should_exit:
+                try:
+                    cleanup_path = create_failure_litter(failure)
+                except Exception:
+                    logger.exception("Could not create visible backup failure markers")
+            try:
+                await send_backup_failure_alert(
+                    client,
+                    failure=failure,
+                    cleanup_path=cleanup_path,
+                )
+            except Exception:
+                logger.exception("Could not deliver backup failure alert to Discord")
+
+            if should_exit:
+                logger.critical(
+                    "Exiting after %s consecutive backup failures",
+                    consecutive_failures,
+                )
+                setattr(client, "exit_code", 1)
+                await client.close()
+                return
 
         await asyncio.sleep(POLL_SECONDS)
 
@@ -942,6 +1187,7 @@ class BackupClient(discord.Client):
         self.tree = app_commands.CommandTree(self)
         self.tree.add_command(purge_backups_command)
         self.backup_warning_times: dict[tuple[int, int], float] = {}
+        self.exit_code = 0
 
     def should_send_backup_warning(self, *, user_id: int, channel_id: int) -> bool:
         now = time.monotonic()
@@ -1011,6 +1257,8 @@ def main() -> None:
     intents = discord.Intents.default()
     client = BackupClient(guild_id=guild_id, intents=intents)
     client.run(token)
+    if client.exit_code:
+        raise SystemExit(client.exit_code)
 
 
 if __name__ == "__main__":

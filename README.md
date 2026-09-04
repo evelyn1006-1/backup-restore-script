@@ -63,6 +63,27 @@ Watch logs:
 sudo journalctl -u backup-discord-bot.service -f
 ```
 
+## Failure Alerts
+
+When a backup fails, the bot creates or reuses `#backup-alerts` under a separate
+`Alerts` category, mentions the owner of the bot application, and records the
+failure in `state/last_failure.json`. The consecutive-failure counter is stored
+in `state/failure_state.json` and resets after a successful backup.
+
+For environments where backup integrity is especially important and failed
+services do not surface clearly, enable the aggressive failure mode in `.env`:
+
+```bash
+LOUD_BACKUP_FAILURES=true
+```
+
+This option defaults to false. When enabled, the third consecutive failure (and
+later consecutive failures) exits the bot nonzero and creates conspicuous
+`A-BACKUP_FAILED_<hash>` through `Y-BACKUP_FAILED_<hash>` files and directories
+throughout the home-directory sort order. It also creates an executable
+`Z-BACKUP_FAILED_<hash>` cleanup script. Running that script removes all matching
+failure markers from the home directory.
+
 ## Discord Commands
 
 Use `/purge_backups` to delete backup channels under the `Backups` category by age.
