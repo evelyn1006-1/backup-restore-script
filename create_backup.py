@@ -57,6 +57,8 @@ EXCLUDE_PATTERNS = (
     ".cargo/git",
     ".codex/cache",
     ".local/share/codex-auto-compaction",
+    ".venv",
+    "*/.venv",
     "*/__pycache__",
     "*/node_modules",
 )
