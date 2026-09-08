@@ -15,6 +15,7 @@ import json
 import logging
 import math
 import os
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -39,6 +40,8 @@ BACKUP_LAST_FAILURE_FILE = BACKUP_STATE_DIR / "last_failure.json"
 BACKUP_FAILURE_STATE_FILE = BACKUP_STATE_DIR / "failure_state.json"
 
 CATEGORY_NAME = "Backups"
+OVERFLOW_CATEGORY_PREFIX = "Backup"
+CATEGORY_CHANNEL_LIMIT = 50
 CHANNEL_PREFIX = "backup"
 ALERT_CATEGORY_NAME = "Alerts"
 ALERT_CHANNEL_NAME = "backup-alerts"
@@ -433,23 +436,49 @@ async def set_backup_channel_write_protection(
 async def ensure_backup_write_protection(
     guild: discord.Guild, category: discord.CategoryChannel | None = None
 ) -> discord.CategoryChannel | None:
-    category = category or discord.utils.get(guild.categories, name=CATEGORY_NAME)
-    if category is None:
+    categories = [category] if category is not None else backup_categories(guild)
+    if not categories:
         return None
 
-    await set_backup_channel_write_protection(category, guild)
+    category_ids = {item.id for item in categories}
+    for backup_category in categories:
+        await set_backup_channel_write_protection(backup_category, guild)
     for channel in guild.text_channels:
-        if channel.category_id == category.id and channel.name.startswith(f"{CHANNEL_PREFIX}-"):
+        if (
+            channel.category_id in category_ids
+            and channel.name.startswith(f"{CHANNEL_PREFIX}-")
+        ):
             await set_backup_channel_write_protection(channel, guild)
 
-    return category
+    return categories[-1]
+
+
+def backup_category_number(name: str) -> int | None:
+    if name == CATEGORY_NAME:
+        return 1
+    match = re.fullmatch(rf"{re.escape(OVERFLOW_CATEGORY_PREFIX)} ([0-9]+)", name)
+    if match is None:
+        return None
+    number = int(match.group(1))
+    return number if number >= 2 else None
+
+
+def backup_categories(guild: discord.Guild) -> list[discord.CategoryChannel]:
+    return sorted(
+        (
+            category
+            for category in guild.categories
+            if backup_category_number(category.name) is not None
+        ),
+        key=lambda category: backup_category_number(category.name) or 0,
+    )
 
 
 def is_backup_text_channel(channel: discord.abc.GuildChannel | None) -> bool:
     return (
         isinstance(channel, discord.TextChannel)
         and channel.category is not None
-        and channel.category.name == CATEGORY_NAME
+        and backup_category_number(channel.category.name) is not None
         and channel.name.startswith(f"{CHANNEL_PREFIX}-")
     )
 
@@ -503,18 +532,40 @@ async def get_target_guild(client: discord.Client) -> discord.Guild:
     return client.guilds[0]
 
 
-async def get_or_create_backups_category(guild: discord.Guild) -> discord.CategoryChannel:
+async def get_or_create_backups_category(
+    guild: discord.Guild, *, force_new: bool = False
+) -> discord.CategoryChannel:
     async def get_or_create() -> discord.CategoryChannel:
-        existing = discord.utils.get(guild.categories, name=CATEGORY_NAME)
-        if existing:
-            return existing
+        existing = backup_categories(guild)
+        if (
+            not force_new
+            and existing
+            and len(existing[-1].channels) < CATEGORY_CHANNEL_LIMIT
+        ):
+            return existing[-1]
+
+        category_number = (
+            (backup_category_number(existing[-1].name) or 1) + 1 if existing else 1
+        )
+        category_name = (
+            CATEGORY_NAME
+            if category_number == 1
+            else f"{OVERFLOW_CATEGORY_PREFIX} {category_number}"
+        )
         return await guild.create_category(
-            CATEGORY_NAME, reason="Create backup archive category"
+            category_name, reason="Create backup archive category"
         )
 
-    category = await with_discord_retries("get or create Backups category", get_or_create)
+    category = await with_discord_retries("get or create backup category", get_or_create)
     await set_backup_channel_write_protection(category, guild)
     return category
+
+
+def is_category_channel_limit_error(exc: discord.HTTPException) -> bool:
+    return (
+        getattr(exc, "code", None) == 50035
+        and "Maximum number of channels in category reached" in str(exc)
+    )
 
 
 async def get_or_create_backup_alert_channel(
@@ -617,21 +668,32 @@ async def create_backup_channel(
         channel_name = f"{base_name}-{suffix}"
         suffix += 1
 
-    async def create_channel() -> discord.TextChannel:
-        existing = discord.utils.get(
-            guild.text_channels, name=channel_name, category=category
-        )
-        if existing:
-            return existing
+    while True:
+        async def create_channel() -> discord.TextChannel:
+            existing = discord.utils.get(
+                guild.text_channels, name=channel_name, category=category
+            )
+            if existing:
+                return existing
 
-        return await guild.create_text_channel(
-            channel_name,
-            category=category,
-            topic=f"Backup upload started {timestamp.isoformat(timespec='seconds')}",
-            reason="Upload triggered by signal.txt",
-        )
+            return await guild.create_text_channel(
+                channel_name,
+                category=category,
+                topic=f"Backup upload started {timestamp.isoformat(timespec='seconds')}",
+                reason="Upload triggered by signal.txt",
+            )
 
-    channel = await with_discord_retries(f"create backup channel #{channel_name}", create_channel)
+        try:
+            channel = await with_discord_retries(
+                f"create backup channel #{channel_name}", create_channel
+            )
+            break
+        except discord.HTTPException as exc:
+            if not is_category_channel_limit_error(exc):
+                raise
+            logger.info("Backup category %s is full; rolling over", category.name)
+            category = await get_or_create_backups_category(guild, force_new=True)
+
     await set_backup_channel_write_protection(channel, guild)
     return channel
 
@@ -794,7 +856,7 @@ async def fetch_backup_manifest_from_channel(
 
 @app_commands.command(
     name="purge_backups",
-    description="Delete backup channels in Backups older than the specified number of days.",
+    description="Delete old backup channels across all backup categories.",
 )
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_channels=True)
@@ -828,13 +890,15 @@ async def purge_backups_command(
 
     await interaction.response.defer(ephemeral=True, thinking=True)
 
-    category = discord.utils.get(guild.categories, name=CATEGORY_NAME)
-    if category is None:
+    categories = backup_categories(guild)
+    if not categories:
         await interaction.followup.send(
-            f"No `{CATEGORY_NAME}` category exists in this server.",
+            "No backup category exists in this server.",
             ephemeral=True,
         )
         return
+
+    category_ids = {category.id for category in categories}
 
     cutoff = discord.utils.utcnow() - timedelta(days=days)
     threshold_label = (
@@ -845,7 +909,7 @@ async def purge_backups_command(
     backup_channels = [
         channel
         for channel in guild.text_channels
-        if channel.category_id == category.id
+        if channel.category_id in category_ids
         and channel.name.startswith(f"{CHANNEL_PREFIX}-")
     ]
     purge_candidates = sorted(
@@ -859,7 +923,7 @@ async def purge_backups_command(
 
     if not purge_candidates:
         await interaction.followup.send(
-            f"No {threshold_label} were found under `{CATEGORY_NAME}`.",
+            f"No {threshold_label} were found under the backup categories.",
             ephemeral=True,
         )
         return

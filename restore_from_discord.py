@@ -263,7 +263,15 @@ def latest_backup_channel_in_channels(channels: list[dict[str, Any]]) -> dict[st
     backup_category_ids = {
         str(channel["id"])
         for channel in channels
-        if channel.get("type") == 4 and channel.get("name") == "Backups"
+        if channel.get("type") == 4
+        and (
+            channel.get("name") == "Backups"
+            or (
+                (match := re.fullmatch(r"Backup ([0-9]+)", channel.get("name", "")))
+                is not None
+                and int(match.group(1)) >= 2
+            )
+        )
     }
     candidates = [
         channel
@@ -338,7 +346,7 @@ def resolve_restore_channel(
         selected = latest_backup_channel_in_channels(channels)
         if selected is None:
             raise SystemExit(
-                f"Could not find any text channels starting with 'backup-' under a 'Backups' category in guild {guild_id}."
+                f"Could not find any text channels starting with 'backup-' under a backup category in guild {guild_id}."
             )
         return str(selected["id"]), selected.get("name"), guild_id
 
@@ -356,7 +364,7 @@ def resolve_restore_channel(
             candidates.append((guild, selected))
     if not candidates:
         raise SystemExit(
-            "Could not find any text channels starting with 'backup-' under a 'Backups' category in any guild."
+            "Could not find any text channels starting with 'backup-' under a backup category in any guild."
         )
     selected_guild, selected_channel = max(candidates, key=lambda item: int(item[1]["id"]))
     return str(selected_channel["id"]), selected_channel.get("name"), str(selected_guild["id"])

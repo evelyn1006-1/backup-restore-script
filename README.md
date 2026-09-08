@@ -5,7 +5,7 @@ Small Discord-backed home-directory backup system.
 It has three main pieces:
 
 - `backup_home.sh` creates a full or differential backup artifact under `artifacts/`.
-- `app.py` watches `signal.txt`; when nonempty, it clears the signal, creates a Discord channel under `Backups`, uploads the newest archive in 10 MB chunks, and records a summary.
+- `app.py` watches `signal.txt`; when nonempty, it clears the signal, creates a Discord channel under `Backups` (rolling over to `Backup 2`, `Backup 3`, and so on when a category reaches Discord's 50-channel limit), uploads the newest archive in 10 MB chunks, and records a summary.
 - `restore_from_discord.py` uses Discord's REST API to download chunk attachments, recombine them, verify the restored archive, and optionally extract it.
 
 ## Setup
@@ -86,7 +86,7 @@ failure markers from the home directory.
 
 ## Discord Commands
 
-Use `/purge_backups` to delete backup channels under the `Backups` category by age.
+Use `/purge_backups` to delete backup channels under `Backups` and any numbered overflow categories by age.
 Set `dry_run` to preview the purge, and set `preserve_full_backups` to keep full
 backup channels even when they match the age cutoff.
 
@@ -109,7 +109,7 @@ export RESTORE_CHANNEL_NAME='backup-YYYYMMDD-HHMMSS'
 curl -fsSL https://raw.githubusercontent.com/evelyn1006-1/backup-restore-script/main/install_restore.sh | sh
 ```
 
-Or let it auto-detect the newest backup channel under a `Backups` category:
+Or let it auto-detect the newest backup channel under `Backups` or a numbered overflow category:
 
 ```bash
 export DISCORD_TOKEN='...'
@@ -117,7 +117,7 @@ export RESTORE_GUILD_ID='...'
 curl -fsSL https://raw.githubusercontent.com/evelyn1006-1/backup-restore-script/main/install_restore.sh | sh
 ```
 
-If `RESTORE_GUILD_ID` and `GUILD_ID` are both omitted too, the bootstrap script scans all guilds the bot is in and picks the newest text channel whose parent category is named `Backups` and whose name starts with `backup-`.
+If `RESTORE_GUILD_ID` and `GUILD_ID` are both omitted too, the bootstrap script scans all guilds the bot is in and picks the newest text channel whose parent category is named `Backups`, `Backup 2`, `Backup 3`, and so on, and whose name starts with `backup-`.
 
 If `RESTORE_ARCHIVE_NAME` is not set, the bootstrap script scans the channel attachments and auto-detects a complete chunk set shaped like:
 

@@ -30,6 +30,15 @@ MANIFEST_DIR = STATE_DIR / "manifests"
 OWNERSHIP_REPAIRED = False
 ARCHIVE_CHANGE_RETRIES = 3
 ARCHIVE_CHANGE_RETRY_DELAY_SECONDS = 5
+NONFATAL_TAR_WARNING_FRAGMENTS = (
+    "file changed as we read it",
+    "File removed before we read it",
+    "socket ignored",
+)
+RETRYABLE_TAR_WARNING_FRAGMENTS = (
+    *NONFATAL_TAR_WARNING_FRAGMENTS,
+    "File shrank by",
+)
 
 EXCLUDE_PATTERNS = (
     ".cache",
@@ -210,7 +219,11 @@ def tar_run_succeeded(*, tar_return: int, pigz_return: int, tar_stderr: str) -> 
     nonfatal_tar_warning = (
         tar_return == 1
         and tar_stderr.strip()
-        and all("file changed as we read it" in line for line in tar_stderr.splitlines() if line.strip())
+        and all(
+            any(fragment in line for fragment in NONFATAL_TAR_WARNING_FRAGMENTS)
+            for line in tar_stderr.splitlines()
+            if line.strip()
+        )
     )
     return (tar_return == 0 or nonfatal_tar_warning) and pigz_return == 0
 
@@ -224,12 +237,8 @@ def tar_failure_is_retryable_file_change(*, tar_return: int, pigz_return: int, t
     if tar_return != 1 or pigz_return != 0 or not tar_stderr.strip():
         return False
 
-    retryable_fragments = (
-        "file changed as we read it",
-        "File shrank by",
-    )
     return all(
-        any(fragment in line for fragment in retryable_fragments)
+        any(fragment in line for fragment in RETRYABLE_TAR_WARNING_FRAGMENTS)
         for line in tar_stderr.splitlines()
         if line.strip()
     )
