@@ -11,3 +11,4 @@ compact-window7-before-fix-20260809/
 .mypy_cache/
 .ruff_cache/
 .DS_Store
+exclude-patterns.txt

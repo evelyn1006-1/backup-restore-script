@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -27,6 +28,7 @@ HOME_DIR = Path("/home/evelyn")
 STATE_DIR = BACKUP_ROOT_DIR / "state"
 INDEX_DIR = STATE_DIR / "indices"
 MANIFEST_DIR = STATE_DIR / "manifests"
+EXCLUDE_PATTERNS_FILE = BASE_DIR / "exclude-patterns.txt"
 OWNERSHIP_REPAIRED = False
 ARCHIVE_CHANGE_RETRIES = 3
 ARCHIVE_CHANGE_RETRY_DELAY_SECONDS = 5
@@ -40,37 +42,36 @@ RETRYABLE_TAR_WARNING_FRAGMENTS = (
     "File shrank by",
 )
 
-EXCLUDE_PATTERNS = (
+UNIVERSAL_EXCLUDE_PATTERNS = (
     ".cache",
     ".npm/_cacache",
     ".local/share/Trash",
-    ".local/share/code-server/extensions",
-    ".local/share/code-server/logs",
-    ".local/share/code-server/CachedProfilesData",
-    ".local/share/code-server/CachedExtensionVSIXs",
-    ".local/share/code-server/coder-logs",
-    ".local/share/code-server/code-server-ipc.sock",
-    ".local/share/code-server/heartbeat",
-    ".local/share/claude/versions",
-    ".local/state/claude/locks",
     "backups/artifacts",
-    "evelyn_mcp_netbridge/.state/artifacts",
+    "backup-restore-work",
     "discord-backup-restore",
     "restored-home_backup_*",
-    ".gunicorn",
-    "bootstrap",
-    ".rustup",
-    ".julia",
-    ".u2net",
-    ".cargo/registry",
-    ".cargo/git",
-    ".codex/cache",
-    ".local/share/codex-auto-compaction",
     ".venv",
     "*/.venv",
     "*/__pycache__",
     "*/node_modules",
 )
+
+
+@functools.lru_cache(maxsize=1)
+def exclude_patterns() -> tuple[str, ...]:
+    try:
+        configured_patterns = EXCLUDE_PATTERNS_FILE.read_text(encoding="utf-8")
+    except OSError as error:
+        raise RuntimeError(
+            f"Could not read backup exclusion patterns from {EXCLUDE_PATTERNS_FILE}: {error}"
+        ) from error
+
+    patterns = [
+        line.strip()
+        for line in configured_patterns.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    return tuple(dict.fromkeys((*UNIVERSAL_EXCLUDE_PATTERNS, *patterns)))
 
 
 @dataclass
@@ -140,7 +141,7 @@ def is_excluded(relative_path: Path) -> bool:
     return any(
         fnmatchcase(relative_posix, pattern)
         or relative_posix.startswith(f"{pattern}/")
-        for pattern in EXCLUDE_PATTERNS
+        for pattern in exclude_patterns()
     )
 
 
@@ -481,7 +482,7 @@ def create_full_backup(*, pigz_processes: int) -> dict:
     run_tar_with_pigz(
         source_dir=HOME_DIR,
         archive_path=archive_path,
-        excludes=EXCLUDE_PATTERNS,
+        excludes=exclude_patterns(),
         pigz_processes=pigz_processes,
     )
 

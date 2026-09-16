@@ -47,6 +47,18 @@ To trigger a Discord upload after a backup exists:
 printf '1' > signal.txt
 ```
 
+### Exclusions
+
+Machine-specific backup exclusion patterns are stored in
+`exclude-patterns.txt`, one home-relative `fnmatch` pattern per line. Blank
+lines and lines beginning with `#` are ignored. Edit that file to add or remove
+local exclusions.
+
+The helper keeps only broadly applicable cache, trash, virtual-environment,
+dependency, and backup-artifact exclusions built in. It exits with an error if
+`exclude-patterns.txt` cannot be read, preventing an unexpectedly large backup
+from being created with incomplete configuration.
+
 ## Bot Service
 
 Install the systemd unit, then reload and start:
