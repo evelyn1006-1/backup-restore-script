@@ -659,6 +659,13 @@ def main() -> int:
     INDEX_DIR.mkdir(parents=True, exist_ok=True)
     MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
 
+    # Prune before creating: if pruning waited for a successful backup, a full
+    # disk would fail every run and the space would never be reclaimed.
+    pruned_artifacts = prune_artifacts(
+        uploaded_days=args.prune_uploaded_days,
+        unuploaded_days=args.prune_unuploaded_days,
+    )
+
     basis = latest_full_manifest(
         max_age_days=args.full_interval_days,
         require_uploaded=args.require_uploaded_basis,
@@ -675,10 +682,7 @@ def main() -> int:
     else:
         result = create_full_backup(pigz_processes=args.pigz_processes)
 
-    result["pruned_artifacts"] = prune_artifacts(
-        uploaded_days=args.prune_uploaded_days,
-        unuploaded_days=args.prune_unuploaded_days,
-    )
+    result["pruned_artifacts"] = pruned_artifacts
     print(json.dumps(result))
     return 0
 
