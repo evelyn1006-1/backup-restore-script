@@ -539,7 +539,9 @@ def create_differential_backup(*, basis: BasisManifest, pigz_processes: int) -> 
 
     deleted_paths = sorted(path for path in basis_index if path not in current_index)
 
-    with tempfile.TemporaryDirectory(prefix="backup-diff-stage-") as temp_dir_name:
+    with tempfile.TemporaryDirectory(
+        prefix="backup-diff-stage-", dir=ARTIFACTS_DIR
+    ) as temp_dir_name:
         stage_root = Path(temp_dir_name) / "staging"
         stage_root.mkdir(parents=True, exist_ok=True)
 
