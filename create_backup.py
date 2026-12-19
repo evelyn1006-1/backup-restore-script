@@ -98,6 +98,15 @@ def parser() -> argparse.ArgumentParser:
         help="Create a fresh full backup when the newest usable full basis is older than this.",
     )
     arg_parser.add_argument(
+        "--early-full-ratio",
+        type=float,
+        default=0.30,
+        help=(
+            "In auto mode, create a full backup early when the previous differential's "
+            "archive exceeded this fraction of its basis full archive (0 disables)."
+        ),
+    )
+    arg_parser.add_argument(
         "--prune-uploaded-days",
         type=int,
         default=7,
@@ -432,7 +441,7 @@ def latest_full_manifest(*, max_age_days: int, require_uploaded: bool) -> BasisM
     return max(candidates, key=lambda item: manifest_created_at(item.data))
 
 
-def latest_uploaded_diff_for_basis(basis_archive_name: str) -> dict | None:
+def latest_diff_for_basis(basis_archive_name: str, *, require_uploaded: bool) -> dict | None:
     candidates = []
     for manifest in list_known_manifests():
         data = manifest.data
@@ -440,7 +449,7 @@ def latest_uploaded_diff_for_basis(basis_archive_name: str) -> dict | None:
             continue
         if data.get("basis", {}).get("archive_name") != basis_archive_name:
             continue
-        if not data.get("upload", {}).get("channel_id"):
+        if require_uploaded and not data.get("upload", {}).get("channel_id"):
             continue
         candidates.append(data)
 
@@ -448,6 +457,20 @@ def latest_uploaded_diff_for_basis(basis_archive_name: str) -> dict | None:
         return None
 
     return max(candidates, key=manifest_created_at)
+
+
+def oversized_previous_diff(basis: BasisManifest, ratio: float) -> dict | None:
+    """Return the basis's latest differential if its archive outgrew ratio x the
+    basis archive. Diffs are cumulative, so every later diff would be at least as
+    large; a fresh full is cheaper from here on."""
+    if ratio <= 0:
+        return None
+    previous = latest_diff_for_basis(basis.data["archive_name"], require_uploaded=False)
+    if previous is None:
+        return None
+    if previous["archive_size"] > ratio * basis.data["archive_size"]:
+        return previous
+    return None
 
 
 def path_from_relative_label(label: str) -> Path:
@@ -569,7 +592,9 @@ def create_differential_backup(*, basis: BasisManifest, pigz_processes: int) -> 
     archive_size = archive_path.stat().st_size
     archive_sha256 = sha256_file(archive_path)
     deleted_paths_sha256 = sha256_file(deleted_paths_path)
-    previous_differential = latest_uploaded_diff_for_basis(basis.data["archive_name"])
+    previous_differential = latest_diff_for_basis(
+        basis.data["archive_name"], require_uploaded=True
+    )
 
     manifest = {
         "schema_version": 1,
@@ -672,7 +697,16 @@ def main() -> int:
     )
     mode = args.mode
     if mode == "auto":
-        mode = "differential" if basis is not None else "full"
+        oversized = None if basis is None else oversized_previous_diff(basis, args.early_full_ratio)
+        if oversized is not None:
+            print(
+                f"Previous differential {oversized['archive_name']} "
+                f"({oversized['archive_size'] / 1e9:.2f} GB) exceeds "
+                f"{args.early_full_ratio:.0%} of basis {basis.data['archive_name']} "
+                f"({basis.data['archive_size'] / 1e9:.2f} GB); creating an early full backup",
+                file=sys.stderr,
+            )
+        mode = "differential" if basis is not None and oversized is None else "full"
 
     if mode == "differential" and basis is not None:
         result = create_differential_backup(
